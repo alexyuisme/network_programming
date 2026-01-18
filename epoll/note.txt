@@ -1,0 +1,574 @@
+epoll：Linux高性能I/O多路复用机制
+
+1.  epoll是什么？
+
+    epoll是Linux内核提供的一种I/O事件通知机制，用于高效地监视多个文件描述符
+    （特别是socket）的I/O状态变化。它是select/poll的现代替代品，专为处理大
+    量并发连接而设计。
+
+    epoll 是 Linux 内核提供的一种 I/O 多路复用机制，用于高效地监控大量文件
+    描述符（file descriptor, fd）上的事件，例如可读、可写、错误等。 它允许
+    一个进程同时监控多个文件描述符，并在某个或某些文件描述符就绪时，通知进程。 
+    这使得单线程的程序可以同时处理多个网络连接或其他 I/O 事件，从而提高程序的
+    并发性能和资源利用率。
+
+    可以理解为: 一个餐厅服务员，需要负责多个桌子的客人。
+
+    -   传统方法 (如 select/poll): 需要轮流查看每一张桌子，看看有没有客人
+        需要服务（例如，举手示意）。 这很浪费时间，特别是当只有少数几张桌子需
+        要服务的时候。 这种方式效率很低，需要轮询所有文件描述符，效率随文件描
+        述符的数量线性下降。
+
+    -   epoll: 给每一张桌子都安装一个指示灯，客人需要服务时，按下按钮，指示
+        灯就会亮起来。 你只需要盯着这些指示灯，一旦有灯亮了，你就知道哪张桌子
+        需要服务了。 这种方式不需要轮询所有桌子，只需要关注有指示灯亮的桌子，
+        效率更高。
+
+
+2.  为什么需要epoll？
+
+    -   传统方法的局限性：
+
+        // select()的局限性示例
+        fd_set read_fds;
+        FD_ZERO(&read_fds);
+
+        // 每次都要重建fd_set
+        for (int i = 0; i < max_clients; i++) {
+            if (client_sockets[i] > 0) {
+                FD_SET(client_sockets[i], &read_fds);
+            }
+        }
+
+        // 时间复杂度O(n)，当n很大时性能差
+        int ready = select(max_fd + 1, &read_fds, NULL, NULL, NULL);
+
+        特性	    select	        poll	        epoll
+        时间复杂度	O(n)	        O(n)	        O(1)
+        最大描述符	1024	        无限制	        无限制
+        内存拷贝	每次调用都拷贝	每次调用都拷贝	内核内存共享
+        触发方式	水平触发	    水平触发	    水平/边缘触发
+
+    -   主要特点和优势:
+
+        -   epoll 不像 select 和 poll 那样需要轮询所有文件描述符，而是通过事件通
+            知机制，只有当文件描述符上有事件发生时才会通知进程。每次取就绪集合的位置
+            固定。并且一定程度上实现异步解耦。
+        
+        -   epoll 在处理大量文件描述符时性能更高，能够有效地支持数万、数十万甚至数
+            百万级别的并发连接。 其性能不会随着文件描述符数量的增加而显著下降。
+        
+        -   epoll 使用了内核中的红黑树和就绪列表 等高效数据结构，优化了事件的存储和
+            查找。
+
+3.  epoll的核心概念
+
+    -   3.1 三种关键数据结构
+
+        // 1. epoll实例 - 内核中的事件表
+        int epoll_fd = epoll_create1(0);
+
+        // 2. epoll_event - 事件结构体
+        struct epoll_event {
+            uint32_t events;    // 事件类型：EPOLLIN, EPOLLOUT等
+            epoll_data_t data;  // 用户数据
+        };
+
+        // 3. epoll_data - 用户数据
+        typedef union epoll_data {
+            void *ptr;
+            int fd;
+            uint32_t u32;
+            uint64_t u64;
+        } epoll_data_t;
+
+    -   3.2 epoll的三种系统调用
+
+        #include <sys/epoll.h>
+
+        // 1. 创建epoll实例
+        int epoll_create1(int flags);
+        // flags: EPOLL_CLOEXEC（exec时关闭）
+
+        // 2. 管理事件注册
+        int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);
+        // op: EPOLL_CTL_ADD, EPOLL_CTL_MOD, EPOLL_CTL_DEL
+
+        // 3. 等待事件发生
+        int epoll_wait(int epfd, struct epoll_event *events,
+                       int maxevents, int timeout);
+
+4.  epoll工作模式详解
+
+    -   4.1 水平触发（LT - Level Triggered，默认模式）
+
+        特点：只要文件描述符可读/可写，epoll_wait就会返回
+
+        默认的水平触发（Level Triggered，LT）： 当文件描述符上有数据可读/可写时，
+        epoll_wait() 会持续返回该文件描述符，直到数据被完全读取/写入。只要条件满
+        足（缓冲区有数据未读，或者可以写入数据），就会一直通知；类似于水面，只要水面
+        超过某个高度，警报就会一直响起。优点是 保证了数据不会丢失，实现简单，容错性
+        好。 缺点: 如果应用程序没有及时处理就绪事件，epoll_wait() 可能会频繁地返
+        回同一个文件描述符，造成忙等待，降低效率。
+
+        // 水平触发示例
+        struct epoll_event event;
+        event.events = EPOLLIN;  // 默认就是水平触发
+        event.data.fd = sockfd;
+
+        epoll_ctl(epoll_fd, EPOLL_CTL_ADD, sockfd, &event);
+
+        // 处理逻辑
+        char buffer[1024];
+        while (true) {
+            int n = epoll_wait(epoll_fd, events, MAX_EVENTS, -1);
+            for (int i = 0; i < n; i++) {
+                if (events[i].events & EPOLLIN) {
+                    // 可以只读部分数据，下次epoll_wait还会通知
+                    ssize_t len = recv(events[i].data.fd, buffer, sizeof(buffer), 0);
+                    if (len > 0) {
+                        // 处理数据...
+                    }
+                }
+            }
+        }
+
+    -   4.2 边缘触发（ET - Edge Triggered）
+
+        特点：只在状态变化时通知一次（如：从不可读到可读）
+
+        // 边缘触发示例
+        struct epoll_event event;
+        event.events = EPOLLIN | EPOLLET;  // 添加EPOLLET标志
+        event.data.fd = sockfd;
+
+        epoll_ctl(epoll_fd, EPOLL_CTL_ADD, sockfd, &event);
+
+        // 处理逻辑
+        while (true) {
+            int n = epoll_wait(epoll_fd, events, MAX_EVENTS, -1);
+            for (int i = 0; i < n; i++) {
+                if (events[i].events & EPOLLIN) {
+                    // 必须一次性读取所有数据！
+                    char buffer[4096];
+                    while (true) {
+                        ssize_t len = recv(events[i].data.fd, buffer, sizeof(buffer), 0);
+                        if (len > 0) {
+                            // 处理数据...
+                        } else if (len == -1) {
+                            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                                break;  // 已经读完所有数据
+                            }
+                            // 错误处理...
+                            break;
+                        } else if (len == 0) {
+                            // 连接关闭
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+5.  epoll的完整工作流程
+
+    请参考epoll_server.cpp
+
+6.  epoll的高性能原理
+
+    -   6.1 内核红黑树
+    
+        // 内核内部实现简化理解
+        struct eventpoll {
+            struct rb_root rbr;      // 红黑树根节点，存储所有监控的fd
+            struct list_head rdlist; // 就绪链表，存放已经就绪的事件
+            wait_queue_head_t wq;    // 等待队列
+        };
+
+        -   红黑树：用于记录用户程序注册的epoll事件。
+        -   等待队列：epoll线程休眠后，用于唤醒epoll线程。
+        -   就绪队列：socket接收和发送数据后，就绪队列会记录socket读事件和写事件。
+
+        // 时间复杂度对比
+        // 添加/删除fd: O(log n) - 红黑树操作
+        // 查找就绪事件: O(1) - 直接遍历就绪链表
+
+    -   6.2 回调机制
+
+        1.  当socket有数据到达时，网卡产生中断
+        2.  内核协议栈处理数据，将数据放入socket缓冲区
+        3.  触发回调函数，将socket加入epoll的就绪链表
+        4.  epoll_wait返回，应用程序处理事件
+
+    -   6.3 零拷贝和内存共享
+
+        -   无需每次传递fd集合：select/poll需要从用户空间拷贝到内核空间
+        -   内核维护事件表：epoll_ctl修改内核中的红黑树
+        -   就绪事件直接返回：epoll_wait只返回已经就绪的事件
+
+7.  epoll的高级特性
+
+    -   7.1 EPOLLONESHOT
+
+        // 确保事件只被一个线程处理
+        event.events = EPOLLIN | EPOLLET | EPOLLONESHOT;
+        epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &event);
+
+        // 在处理完事件后需要重新注册
+        void handle_event(int fd) {
+            // 处理数据...
+            
+            // 重新注册事件
+            event.events = EPOLLIN | EPOLLET | EPOLLONESHOT;
+            event.data.fd = fd;
+            epoll_ctl(epoll_fd, EPOLL_CTL_MOD, fd, &event);
+        }
+
+    -   7.2 EPOLLEXCLUSIVE（Linux 4.5+）
+
+        // 防止惊群效应（多个进程/线程被同时唤醒）
+        event.events = EPOLLIN | EPOLLEXCLUSIVE;
+        // 只有部分进程会被唤醒，而不是全部
+
+    -   7.3 性能优化参数
+
+        # 调整系统参数优化epoll性能
+        sudo sysctl -w net.core.somaxconn=65535  # 最大连接队列
+        sudo sysctl -w fs.file-max=1000000       # 最大文件描述符
+        sudo sysctl -w net.ipv4.tcp_max_syn_backlog=65535  # SYN队列大小
+
+8.  epoll与其他技术的对比
+
+    技术	     适用场景	            特点
+    epoll	    Linux高并发服务器	    性能最好，支持边缘触发
+    kqueue	    FreeBSD/macOS	      BSD系统的epoll等效
+    IOCP	    Windows	异步I/O，      完成端口模型
+    io_uring	Linux 5.1+	          下一代异步I/O，零系统调用
+
+9.  实际应用中的最佳实践
+
+    -   9.1 Reactor模式
+
+        // Reactor模式基于epoll实现
+        class Reactor {
+        private:
+            int epoll_fd_;
+            std::unordered_map<int, EventHandler*> handlers_;
+            
+        public:
+            void register_handler(int fd, EventHandler* handler, uint32_t events) {
+                struct epoll_event event;
+                event.events = events;
+                event.data.ptr = handler;  // 使用ptr存储处理器
+                
+                epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &event);
+                handlers_[fd] = handler;
+            }
+            
+            void run() {
+                while (true) {
+                    struct epoll_event events[MAX_EVENTS];
+                    int n = epoll_wait(epoll_fd_, events, MAX_EVENTS, -1);
+                    
+                    for (int i = 0; i < n; i++) {
+                        EventHandler* handler = (EventHandler*)events[i].data.ptr;
+                        handler->handle_event(events[i].events);
+                    }
+                }
+            }
+        };
+
+    -   9.2 连接池管理
+
+        // 使用epoll管理连接池
+        class ConnectionPool {
+        private:
+            int epoll_fd_;
+            std::vector<Connection*> connections_;
+            
+        public:
+            void add_connection(Connection* conn) {
+                // 设置为非阻塞
+                fcntl(conn->fd(), F_SETFL, O_NONBLOCK);
+                
+                // 注册到epoll（边缘触发）
+                struct epoll_event event;
+                event.events = EPOLLIN | EPOLLOUT | EPOLLET | EPOLLRDHUP;
+                event.data.ptr = conn;
+                
+                epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, conn->fd(), &event);
+                connections_.push_back(conn);
+            }
+            
+            void process_events() {
+                struct epoll_event events[128];
+                int n = epoll_wait(epoll_fd_, events, 128, 0);  // 非阻塞
+                
+                for (int i = 0; i < n; i++) {
+                    Connection* conn = (Connection*)events[i].data.ptr;
+                    
+                    if (events[i].events & EPOLLIN) {
+                        conn->handle_read();
+                    }
+                    if (events[i].events & EPOLLOUT) {
+                        conn->handle_write();
+                    }
+                    if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
+                        remove_connection(conn);
+                    }
+                }
+            }
+        };
+
+10. 总结
+
+    epoll的核心优势：
+
+    1.  高效处理大量并发连接：O(1)时间复杂度
+    2.  内存友好：内核维护数据结构，避免内存拷贝
+    3.  支持边缘触发：减少不必要的事件通知
+    4.  可扩展性强：轻松支持数万甚至数十万并发连接
+
+    epoll是Linux高性能网络编程的基石，Nginx、Redis、memcached等高性能服务器都基于epoll实现。
+    理解epoll的工作原理对于开发高性能网络应用至关重要。
+
+-   深入研究epoll
+
+    1.  从内核看epoll机制
+
+        select和poll虽然能够实现IO复用的功能，但是由于设计的缺陷，select和poll无法处理海量
+        的网络连接，并且随着网络连接数量的增加，select和poll效率越来越低。
+
+        此时急需一种更为高效的IO复用机制解决海量并发请求问题，epoll机制就是为了解决该问题而诞
+        生的。要理解epoll机制并不容易，很多同学一直学不好epoll，一个很重要的原因是不理解底层
+        实现原理，我们从内核的角度观察epoll具体做了哪些事情，有了这个基础再去学习epoll编程，
+        学习过程将会变得非常简单。
+
+    2.  如图epoll.jpg所示，epoll机制分为两个部分：用户态部分和内核态部分。
+
+        用户态部分通过3个系统调用：epoll_create，epoll_ctl，epoll_wait和内核进行交互。内核
+        态部分实现比较复杂，我们将围绕struct eventpoll内核对象来讲解。struct eventpoll对象
+        是epoll机制实现的关键数据结构，包含三个重要成员：rbr（红黑树），rdlist（就绪队列），wq
+        （等待队列）。
+
+        -   红黑树：用于记录用户程序注册的epoll事件。
+        -   等待队列：epoll线程休眠后，用于唤醒epoll线程。
+        -   就绪队列：socket接收和发送数据后，就绪队列会记录socket读事件和写事件。
+
+        用户程序调用epoll_create函数后，会在内核创建struct eventpoll对象，同时会返回一个文件
+        描述符给用户，该文件描述符用于查询进程文件表，找到对应的文件，再通过文件找到
+        struct eventpoll对象。
+
+        用户程序通过epoll_ctl函数添加，修改，删除socket事件，注册成功的socket事件会插入红黑树。
+        socket事件添加成功后，epoll才能监听socket读写事件。
+
+        如果epoll就绪队列有就绪事件，用户程序调用epoll_wait函数会成功获取到就绪事件。如果没有就
+        绪事件，则epoll线程陷入休眠。
+
+        当socket接收到数据后，通过socket等待队列可以唤醒休眠的epoll线程，并将socket封装成epoll
+        就绪事件插入就绪队列。此时epoll线程已经被唤醒，epoll线程可以将就绪事件拷贝至用户程序。
+
+2.  epoll编程实战
+    
+    有了前面epoll内核工作原理的分析，我们对epoll有了更深入的理解。学习epoll编程需要熟练掌握epoll3个\
+    接口：epoll_create、epoll_ctl、epoll_wait。
+
+    -   2.1 编程接口
+
+        (1) epoll_create函数
+
+            epoll_create函数是一个系统调用，用于在内核创建struct eventpoll实例。
+
+            #include <sys/epoll.h>int epoll_create(int size);
+
+            参数：size参数并没有实际意义，但一定要大于0。
+
+            返回值：成功返回epoll文件描述符；失败返回-1，并设置errno。
+
+            我们看一下内核源码实现：
+
+            SYSCALL_DEFINE1(epoll_create, int, size){    
+                if (size <= 0) return -EINVAL; //size小于等于0，返回错误    
+                return do_epoll_create(0); //传入参数没用到size
+            }
+
+        (2) epoll_ctl函数
+
+            epoll_ctl函数用于向epoll 实例中添加、修改或删除文件描述符（通常代表一
+            个网络连接或者文件），并设置这些文件描述符感兴趣的事件类型，如可读、可写或
+            者有异常发生。
+
+            如图epoll_ctl.jpg所示，epoll_ctl函数添加socket事件时，主要做了两件事：
+
+            插入socket事件节点至红黑树。
+
+            创建一个等待队列项插入socket等待队列，用于socket接收数据时唤醒epoll线程。
+
+            epoll_ctl 函数原型：
+
+            #include <sys/epoll.h>
+            int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);
+
+            参数：
+
+        ‌    epfd‌：指向由epoll_create 创建的 epoll 实例的文件描述符。
+
+            op: 表示要对目标文件描述符执行的操作，可以是以下几个值之一：
+
+            -   EPOLL_CTL_ADD：向 epoll 实例中添加一个新的文件描述符。
+            -   EPOLL_CTL_MOD：修改已存在文件描述符的事件类型。
+            -   EPOLL_CTL_DEL：从 epoll 实例中删除一个文件描述符。
+
+            ‌fd‌：需要操作的目标文件描述符。
+
+            event‌：指向struct epoll_event结构的指针，该结构指定了需要监听的事件类型。
+
+            返回值：成功返回0；失败返回-1，并设置errno。
+
+            struct epoll_event结构体定义如下：
+
+            struct epoll_event {
+                uint32_t events;
+                epoll_data_t data;
+            };
+
+            events‌：指定要监听的事件类型，常见事件类型见图epoll_events.jpg
+
+            data‌：用户自定义的数据，通常用于存储与文件描述符相关的上下文信息，
+                获取就绪事件成功后，事件数组会记录data数据。
+
+            struct epoll_data结构体定义如下：
+
+            typedefunion epoll_data {
+                void *ptr;
+                int fd;           //设置socket文件描述符
+                uint32_t u32;
+                uint64_t u64;
+            } epoll_data_t;
+    
+        (3) epoll_wait函数
+
+            epoll_wait函数用于等待在 epoll 实例上注册的文件描述符上发生的事件。
+            这个函数会阻塞调用线程，直到有事件发生或超时。
+
+            当socket接收到数据后，会通过socket等待队列回调函数去检测epoll等待队
+            列项，并将epoll线程唤醒，epoll线程被唤醒成功后，epoll线程再次查询就
+            绪队列，此时就能成功返回socket事件。
+
+            epoll_wait函数原型:
+
+            #include <sys/epoll.h>
+            int epoll_wait(int epfd, struct epoll_event *events, int 
+                            maxevents, int timeout);
+            
+            参数：
+
+            epfd：epoll文件描述符。
+
+            events：epoll事件数组。
+
+            maxevents：指定events 数组的大小，即可以存储的最大事件数。
+
+            timeout：超时时间。
+
+            -1：表示无限等待，直到有事件发生。
+            0：表示立即返回，不等待任何事件。
+            正数：表示等待的最大时间（毫秒）。
+
+            返回值：小于0表示出错；等于0表示超时；大于0表示获取事件成功，返回就绪事件个数。
+
+    3.  epoll编程流程
+    
+        前面我们已经学会了使用epoll3个接口，接下来我们要实现一个完整epoll编程示例，如图epoll_main.jpg所示，
+        该流程是一个epoll编程流程，我们按照这样一个流程去编写代码，思路会很清晰，不容易出错。
+
+        int main(int argc, char *argv[]) {
+            structepoll_eventev, events[MAX_EVENTS];
+            int sock_fd, ret = 0;
+            int efd = epoll_create(10); //创建epoll实例
+            ev.data.fd = sock_fd;
+            ev.events = EPOLLIN;    //注册监听套接字事件
+            epoll_ctl(efd, EPOLL_CTL_ADD, sock_fd, &ev);
+            while (1) {
+                //超时1000毫秒，获取就绪事件
+                int nfds = epoll_wait(efd, events, MAX_EVENTS, 1000);
+                if (nfds == -1) return-1; //获取失败退出
+                elseif (nfds == 0) continue; //超时，继续下一轮事件获取
+                for (int i = 0; i < nfds; i++) {//轮询就绪事件数组
+                    int fd = events[i].data.fd;
+                    if (fd == sock_fd) { //监听套接字
+                        new_fd = accept(sock_fd, (struct sockaddr *)&peer, &addrlen);
+                        setnonblocking(new_fd); //设置新套接字为非阻塞模式
+                        ev.data.fd = new_fd;
+                        ev.events = EPOLLIN|EPOLLET;                //添加新套接字
+                        epoll_ctl(efd, EPOLL_CTL_ADD, new_fd, &ev);
+                    } else { //业务套接字
+                        if (events[i].events & EPOLLIN) { //EPOLLIN事件
+                            recv(fd, recv_buf, len, 0); //业务套接字接收数据
+                        }
+                    }
+                }  
+            }
+            return0;
+        }
+
+    4.  epoll常见问题？
+
+        (1) ET模式和LT模式区别？
+
+            ET模式称为边缘触发，LT模式称为水平触发。
+
+            添加socket事件时如果设置为ET模式，当socket接收数据后，epoll就绪队列只会插入
+            一次socket就绪事件，epoll_wait检测到socket读事件后，必须一次性把socket缓冲
+            区数据全部读完，否则数据可能丢失。
+
+            如果设置为LT模式，此次调用epoll_wait没有读socket缓冲区，下一次调用epoll_wait
+            依然能够检测到socket就绪事件，直到socket缓冲区数据被读完。
+
+            我们通过内核源码观察二者区别。
+
+            .......if(!(epi->event.events & EPOLLET)) { // LT模式 //将取出来的就绪事
+            件，继续插入就绪队列 list_add_tail(&epi->rdllink, &ep->rdllist); }
+
+            关于水平触发和边沿触发哪种效率更高，实际上两者的性能差异非常微小，在大多数应用场景下
+            可以忽略不计。选择哪种模式更多取决于编程习惯、业务逻辑的复杂性以及对资源利用的精细控制：
+
+            -   边沿触发的优势：通过一次性循环读取所有数据，可以减少epoll_wait的调用次数，从而减
+                少用户态与内核态之间的上下文切换。这对于处理大量、连续的数据流可能略有优势，因为它
+                能将一次事件通知中的所有相关数据集中处理，有助于提高CPU缓存的命中率，并简化后续的
+                业务解析流程。因此，ET模式常被高性能网络服务器采用，尤其是在需要最大化吞吐量和最小
+                化延迟的场景。
+
+            -   水平触发的优势：编程模型更简单，不易出错。对于小数据量或请求-响应模式的应用，LT模式
+                可以更好地适应业务逻辑，因为即使只读取部分数据，系统也会保证事件再次触发。
+
+            对于大多数应用，LT模式因其简单性而更受欢迎。只有在对性能有极致要求，并且能够熟练处理非阻
+            塞I/O和循环读取逻辑的场景下，才推荐使用ET模式。
+
+
+        (2) epoll高效的秘密？
+
+            epoll之所以高效，主要有以下原因：
+
+            epoll等待队列机制，当就绪队列没有socket事件时主动让出CPU，阻塞进程，提高CPU利用率，
+            就绪队列收到socket事件后，唤醒epoll线程处理。
+
+            红黑树提高epoll事件增加，删除，修改效率。
+
+            任务越多，进程出让CPU概率越小，epoll线程工作效率越高，所以epoll非常适合高并发场景。
+
+        (3) epoll为阻塞模式是否影响性能？
+
+            当epoll_wait未检测到epoll事件时会出让CPU并阻塞进程，这种阻塞是非常有必要的，如果不及
+            时出让CPU会浪费CPU资源，导致其他任务无法抢占CPU，只要socket接收到数据后，及时唤醒
+            epoll进程，就不会影响epoll性能。
+
+        (4) socket设置成阻塞和非阻塞？
+
+            socket采用非阻塞方式。socket设置成阻塞模式会存在以下几个问题：
+
+            IO复用通常是一个进程处理多个网络连接，如果socket为阻塞模式，那么其中一个socket阻塞会导致
+            进程阻塞，其他socket也无法读写数据。
+
+            阻塞的本质是进程状态和上下文切换，频繁的阻塞会把让CPU一直处于上下文切换的状态中，浪费CPU资源。
+

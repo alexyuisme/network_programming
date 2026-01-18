@@ -1,0 +1,55 @@
+-   What are Sockets
+
+    A socket is an endpoint for communication between two processes. In the 
+    context of Linux, sockets can be used for both local (Unix domain sockets) 
+    and network (Internet sockets) communication. Sockets are identified by a 
+    unique combination of an IP address and a port number.
+
+-   Socket Types
+
+    -   Stream Sockets (TCP)
+
+        These sockets provide a reliable, connection-oriented communication. 
+        Data is delivered in a sequential and error-free manner. Transmission 
+        Control Protocol (TCP) is the most common protocol used with stream 
+        sockets.
+
+    -   Datagram Sockets (UDP)
+    
+        Datagram sockets provide a connectionless, unreliable communication. 
+        Data is sent in discrete packets, and there is no guarantee of 
+        delivery, order, or error-free transmission. User Datagram Protocol 
+        (UDP) is used with datagram sockets.
+
+    -   Raw Sockets 
+    
+        Raw sockets allow direct access to the underlying network protocols. 
+        They are mainly used for tasks such as network monitoring and packet 
+        sniffing.
+
+-   Socket Address Families
+
+    -   AF_INET: This address family is used for IPv4 Internet protocols.
+    -   AF_INET6: Used for IPv6 Internet protocols.
+    -   AF_UNIX: Used for local inter-process communication on the same machine.
+
+-   multicast networking
+
+    Multicast in networking is a communication method that enables one sender 
+    to reach multiple receivers simultaneously over an IP network. Unike unicast 
+    , where data is sent from one sender to one receiver, and broadcast where 
+    data is sent from one sender to all possible receivers on a network 
+    segment, multicast allows data to be transmitted to a specific group of 
+    recipients who have expressed interest in receiving the data. This group 
+    of recipients is referred to as multicast group.
+
+    -   key characteristics of multicast networking include:
+
+        -   Efficiency
+        -   Scalability
+        -   Selective Delivery
+        -   IP multicast Addresses
+        -   Multicast Protocols
+        -   Applications
+        -   Routers and Network Support
+        -   Security

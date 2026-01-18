@@ -1,0 +1,288 @@
+non-blocking socket(非阻塞套接字详细解释)
+
+1.  什么是非阻塞套接字？
+
+    -   1.1 基本概念
+    
+        -   阻塞套接字：I/O操作（读/写）会一直等待，直到操作完成或发生错误
+        -   非阻塞套接字：I/O操作会立即返回，不管操作是否完成
+
+    -   1.2 核心区别
+
+        // 阻塞模式 recv()
+        ssize_t recv_len = recv();
+        // 程序会卡在这里，直到：
+        // 1. 收到数据
+        // 2. 连接关闭
+        // 3. 发生错误
+
+        // 非阻塞模式 recv()
+        ssize_t recv_len = recv(sockfd, buffer, size, 0);
+        if (recv_len > 0) {
+            // 成功接收到数据
+        } else if (recv_len == -1) {
+            if (errno == EWOULDBLOCK || errno == EAGAIN) {
+                // 没有数据可读，立即返回
+            } else {
+                // 真正的错误
+            }
+        }
+
+2.  为什么需要非阻塞套接字？
+
+    -   2.1 阻塞模式的问题
+
+        // 阻塞模式的典型问题场景
+        while (true) {
+            // 阻塞在recv()上，无法处理其他socket
+            ssize_t len = recv(socket1, buf, sizeof(buf), 0);
+            
+            // 即使socket2有数据，也要等socket1处理完
+            // 这会导致：
+            // 1. 延迟增加
+            // 2. 资源利用率低
+            // 3. 可伸缩性差
+        }
+
+    -   2.2 非阻塞模式的优势
+
+        特性	    阻塞模式	非阻塞模式
+        线程阻塞	是	        否
+        CPU利用率	低	        高
+        延迟	    高	        低
+        可伸缩性	差	        好
+        多连接处理	需要多线程	单线程可处理多个
+
+3.  设置非阻塞模式的方法
+
+    -   3.1 使用 fcntl()（最常用）- manipulate file descriptor
+
+        #include <fcntl.h>
+        #include <unistd.h>
+
+        bool setSocketNonBlocking(int fd) {
+            int flags = fcntl(fd, F_GETFL, 0);
+            if (flags == -1) return false;
+            
+            // 设置非阻塞标志
+            return fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1;
+        }
+
+    -   3.2 使用 socket() 创建时指定
+
+        // Linux特有的方式
+        int sockfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+
+        // 或者对于accept()
+        int client_fd = accept4(server_fd, addr, addrlen, SOCK_NONBLOCK);
+
+    -   3.3 使用 ioctl()
+
+        #include <sys/ioctl.h>
+
+        bool setNonBlockingWithIOCTL(int fd) {
+            int on = 1;
+            return ioctl(fd, FIONBIO, &on) == 0;
+        }
+
+4.  非阻塞I/O的编程模式
+
+    -   4.1 忙等待（Busy-waiting）- 不推荐
+
+        // 不推荐的方式：消耗大量CPU
+        while (true) {
+            ssize_t len = recv(sockfd, buffer, size, 0);
+            if (len > 0) {
+                // 处理数据
+            } else if (len == -1 && errno == EWOULDBLOCK) {
+                // 没有数据，继续循环
+                continue;
+            } else {
+                // 错误处理
+                break;
+            }
+        }
+
+    -   4.2 配合I/O多路复用 - 推荐
+
+        -   4.2.1 使用 select()
+
+            fd_set read_fds;
+            FD_ZERO(&read_fds);
+            FD_SET(sockfd, &read_fds);
+
+            struct timeval timeout = {0, 100000}; // 100ms
+
+            int ready = select(sockfd + 1, &read_fds, NULL, NULL, &timeout);
+            if (ready > 0 && FD_ISSET(sockfd, &read_fds)) {
+                // socket可读，执行recv()不会阻塞
+                recv(sockfd, buffer, size, 0);
+            }
+        
+        -   4.2.2 使用 poll()
+
+            #include <poll.h>
+
+            struct pollfd fds[1];
+            fds[0].fd = sockfd;
+            fds[0].events = POLLIN;  // 监视可读事件
+
+            int ready = poll(fds, 1, 100); // 100ms超时
+            if (ready > 0 && (fds[0].revents & POLLIN)) {
+                // socket可读
+                recv(sockfd, buffer, size, 0);
+            }
+
+        -   4.2.3 使用 epoll（Linux最优）
+
+            #include <sys/epoll.h>
+
+            int epoll_fd = epoll_create1(0);
+            struct epoll_event event;
+            event.events = EPOLLIN | EPOLLET;  // 边缘触发模式
+            event.data.fd = sockfd;
+
+            epoll_ctl(epoll_fd, EPOLL_CTL_ADD, sockfd, &event);
+
+            struct epoll_event events[10];
+            int n = epoll_wait(epoll_fd, events, 10, 100); // 100ms
+            for (int i = 0; i < n; i++) {
+                if (events[i].events & EPOLLIN) {
+                    // 读取所有可用数据
+                    while (true) {
+                        ssize_t len = recv(events[i].data.fd, buffer, size, 0);
+                        if (len == -1 && errno == EWOULDBLOCK) {
+                            break; // 没有更多数据了
+                        }
+                        // 处理数据...
+                    }
+                }
+            }
+
+5.  非阻塞套接字的特殊行为
+
+    -   5.1 connect() 的非阻塞行为
+
+        // 非阻塞connect()会立即返回
+        int result = connect(sockfd, (struct sockaddr*)&addr, sizeof(addr));
+        if (result == -1 && errno != EINPROGRESS) {
+            // 立即失败
+        } else if (result == 0) {
+            // 立即连接成功（本地连接）
+        } else {
+            // EINPROGRESS，连接在进行中
+            // 需要使用select/poll/epoll监视socket是否可写
+            fd_set write_fds;
+            FD_ZERO(&write_fds);
+            FD_SET(sockfd, &write_fds);
+            
+            struct timeval timeout = {5, 0}; // 5秒超时
+            if (select(sockfd + 1, NULL, &write_fds, NULL, &timeout) > 0) {
+                // 检查是否真的连接成功
+                int error = 0;
+                socklen_t len = sizeof(error);
+                getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &error, &len);
+                if (error == 0) {
+                    // 连接成功
+                }
+            }
+        }
+
+    -   5.2 accept() 的非阻塞行为
+
+        // 非阻塞accept()
+        while (true) {
+            int client_fd = accept(server_fd, NULL, NULL);
+            if (client_fd >= 0) {
+                // 成功接受连接
+                process_client(client_fd);
+            } else if (errno == EWOULDBLOCK || errno == EAGAIN) {
+                // 没有待处理的连接
+                break;
+            } else {
+                // 错误
+                perror("accept");
+                break;
+            }
+        }
+
+    -   5.3 send()/write() 的非阻塞行为
+
+        // 非阻塞send()可能只发送部分数据
+        ssize_t total_sent = 0;
+        while (total_sent < data_len) {
+            ssize_t sent = send(sockfd, data + total_sent, data_len - total_sent, 0);
+            if (sent > 0) {
+                total_sent += sent;
+            } else if (sent == -1) {
+                if (errno == EWOULDBLOCK || errno == EAGAIN) {
+                    // 发送缓冲区已满，需要等待
+                    // 使用select/poll监视socket可写
+                    wait_for_writable(sockfd);
+                    continue;
+                } else {
+                    // 真正的错误
+                    break;
+                }
+            }
+        }
+
+6.  实际应用示例：高性能Echo服务器
+
+    请参考non_blocking_echo_server.cpp
+
+7.  性能优化建议
+
+    -   7.1 边缘触发 vs 水平触发
+        
+        -   水平触发（LT）：只要缓冲区有数据，就会一直通知
+        -   边缘触发（ET）：只有状态变化时通知一次，需要一次性读取所有数据
+
+    -   7.2 零拷贝技术
+
+        // 使用sendfile()进行零拷贝文件传输
+        #include <sys/sendfile.h>
+
+        ssize_t sendfile(int out_fd, int in_fd, off_t* offset, size_t count);
+
+    -   7.3 使用SO_RCVBUF和SO_SNDBUF
+
+        // 增大缓冲区减少系统调用
+        int buf_size = 1024 * 1024; // 1MB
+        setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
+        setsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size));
+
+    -   7.4 避免小包发送（Nagle算法）
+
+        // 对于低延迟应用，禁用Nagle算法
+        int flag = 1;
+        setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+
+-   8. 常见问题及解决方案
+
+    -   8.1 EWOULDBLOCK vs EAGAIN
+    
+        -   在大多数系统上，这两个错误码是相同的
+        -   都是表示"资源暂时不可用"
+
+    -   8.2 部分读/写问题
+        
+        -   非阻塞I/O可能只传输部分数据
+        -   需要循环读取/写入，直到完成
+
+    -   8.3 连接建立超时
+        
+        -   非阻塞connect()需要使用select/poll监视
+        -   设置合理的超时时间
+
+-   总结
+
+    非阻塞套接字是高性能网络编程的基础，它允许：
+
+    1.  单线程处理多个连接，减少上下文切换
+    2.  更好的CPU利用率，避免线程阻塞
+    3.  更低的延迟，及时响应多个事件
+    4.  更高的吞吐量，充分利用网络带宽
+
+    关键是要结合I/O多路复用技术（epoll/kqueue）来高效管理多个非阻塞套接字，这是现代
+    高性能服务器的标准架构模式。
